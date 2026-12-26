@@ -197,10 +197,19 @@ export class SQLServerAdapter implements DbAdapter {
           c.NUMERIC_SCALE,
           c.IS_NULLABLE,
           c.COLUMN_DEFAULT,
-          c.ORDINAL_POSITION
+          c.ORDINAL_POSITION,
+          CAST(ep.value AS nvarchar(max)) AS COLUMN_COMMENT
         FROM INFORMATION_SCHEMA.COLUMNS c
         JOIN INFORMATION_SCHEMA.TABLES t
           ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+        LEFT JOIN sys.tables st
+          ON st.name = c.TABLE_NAME AND SCHEMA_NAME(st.schema_id) = c.TABLE_SCHEMA
+        LEFT JOIN sys.columns sc
+          ON sc.object_id = st.object_id AND sc.name = c.COLUMN_NAME
+        LEFT JOIN sys.extended_properties ep
+          ON ep.major_id = sc.object_id
+          AND ep.minor_id = sc.column_id
+          AND ep.name = 'MS_Description'
         WHERE t.TABLE_TYPE = 'BASE TABLE'
           AND t.TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA')
         ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
@@ -336,6 +345,7 @@ export class SQLServerAdapter implements DbAdapter {
         ),
         nullable: col.IS_NULLABLE === 'YES',
         defaultValue: col.COLUMN_DEFAULT?.trim() || undefined,
+        comment: col.COLUMN_COMMENT || undefined,
       });
     }
 

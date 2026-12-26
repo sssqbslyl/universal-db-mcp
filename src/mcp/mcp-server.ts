@@ -2,7 +2,6 @@
 
 /**
  * MCP 数据库万能连接器 - 主服务器
- * 通过 Model Context Protocol 让 Claude Desktop 连接数据库
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -15,6 +14,29 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { DbAdapter, DbConfig } from '../types/adapter.js';
 import { DatabaseService, SchemaCacheConfig } from '../core/database-service.js';
 import { createAdapter, normalizeDbType } from '../utils/adapter-factory.js';
+import { formatQueryResult, type QueryOutputFormat } from './query-format.js';
+import { writeQueryResultFile } from './query-file.js';
+import { toSchemaOverview } from './schema-overview.js';
+import {
+  TrustedCodeRunner,
+  getTrustedCodeDriver,
+  isTrustedCodeSupported,
+  resolveTrustedCodeSource,
+} from './code-runner.js';
+
+export interface DatabaseMCPServerOptions {
+  enableTrustedCode?: boolean;
+}
+
+const DB_TYPE_ENUM = [
+  'mysql', 'postgres', 'redis', 'oracle', 'dm', 'sqlserver',
+  'mongodb', 'sqlite', 'kingbase', 'gaussdb', 'oceanbase',
+  'tidb', 'clickhouse', 'polardb', 'vastbase', 'highgo', 'goldendb',
+] as const;
+
+function jsonText(value: unknown): string {
+  return JSON.stringify(value);
+}
 
 /**
  * 数据库 MCP 服务器类
@@ -25,10 +47,20 @@ export class DatabaseMCPServer {
   private config: DbConfig | null;
   private databaseService: DatabaseService | null = null;
   private cacheConfig: Partial<SchemaCacheConfig>;
+  private enableTrustedCode: boolean;
+  private codeRunner: TrustedCodeRunner | null = null;
 
-  constructor(config?: DbConfig, cacheConfig?: Partial<SchemaCacheConfig>) {
+  constructor(
+    config?: DbConfig,
+    cacheConfig?: Partial<SchemaCacheConfig>,
+    options?: DatabaseMCPServerOptions
+  ) {
     this.config = config || null;
     this.cacheConfig = cacheConfig || {};
+    this.enableTrustedCode = options?.enableTrustedCode === true;
+    if (this.enableTrustedCode) {
+      this.codeRunner = new TrustedCodeRunner();
+    }
     this.server = new Server(
       {
         name: 'universal-db-mcp',
@@ -48,178 +80,158 @@ export class DatabaseMCPServer {
    * 设置 MCP 协议处理器
    */
   private setupHandlers(): void {
-    // 列出可用工具
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
-      return {
-        tools: [
-          {
-            name: 'execute_query',
-            description: '执行 SQL 查询或数据库命令。支持 SELECT、JOIN、聚合等查询操作。如果启用了写入模式，也可以执行 INSERT、UPDATE、DELETE 等操作。',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                query: {
-                  type: 'string',
-                  description: '要执行的 SQL 语句或数据库命令',
-                },
-                params: {
-                  type: 'array',
-                  description: '查询参数（可选，用于参数化查询防止 SQL 注入）',
-                  items: {
-                    type: 'string',
-                  },
-                },
+      const tools: Array<Record<string, unknown>> = [
+        {
+          name: 'execute_query',
+          description: '执行 SQL。默认稀疏 KV，format=json 返回原始结果。output=file 时写入临时文件并返回绝对路径。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: 'SQL 或数据库命令' },
+              params: {
+                type: 'array',
+                description: '参数化查询参数',
+                items: { type: 'string' },
               },
-              required: ['query'],
-            },
-          },
-          {
-            name: 'get_schema',
-            description: '获取数据库结构信息，包括所有 Schema 中用户可访问的表名、列名、数据类型、主键、索引等元数据。在执行查询前调用此工具可以帮助理解数据库结构。结果会被缓存以提高性能。',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                forceRefresh: {
-                  type: 'boolean',
-                  description: '是否强制刷新缓存（可选，默认 false）。设为 true 可获取最新的数据库结构。',
-                },
+              format: {
+                type: 'string',
+                description: 'kv（默认）或 json',
+                enum: ['kv', 'json'],
+              },
+              output: {
+                type: 'string',
+                description: 'inline（默认）直接返回结果，file 写入临时文件并返回绝对路径',
+                enum: ['inline', 'file'],
               },
             },
+            required: ['query'],
           },
-          {
-            name: 'get_table_info',
-            description: '获取指定表的详细信息，包括列定义、索引、预估行数等。用于深入了解某个表的结构。',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                tableName: {
-                  type: 'string',
-                  description: '表名。支持 schema.table_name 格式指定 Schema（如 analytics.users）。不指定 Schema 时查询默认 Schema。',
-                },
-                forceRefresh: {
-                  type: 'boolean',
-                  description: '是否强制刷新缓存（可选，默认 false）',
-                },
+        },
+        {
+          name: 'get_schema',
+          description: '数据库概览：库名、类型、表名和表注释。full=true 返回完整结构。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              forceRefresh: { type: 'boolean', description: '强制刷新缓存' },
+              full: { type: 'boolean', description: '返回完整 schema' },
+            },
+          },
+        },
+        {
+          name: 'get_table_info',
+          description: '单表详情：列、类型、注释、主键、索引、外键。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              tableName: { type: 'string', description: '表名，支持 schema.table' },
+              forceRefresh: { type: 'boolean', description: '强制刷新缓存' },
+            },
+            required: ['tableName'],
+          },
+        },
+        {
+          name: 'clear_cache',
+          description: '清除 Schema 缓存。',
+          inputSchema: { type: 'object', properties: {} },
+        },
+        {
+          name: 'get_enum_values',
+          description: '列出列的去重值，默认最多 50。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              tableName: { type: 'string', description: '表名，支持 schema.table' },
+              columnName: { type: 'string', description: '列名' },
+              limit: { type: 'number', description: '最大返回数，默认 50，上限 100' },
+              includeCount: { type: 'boolean', description: '是否返回出现次数' },
+            },
+            required: ['tableName', 'columnName'],
+          },
+        },
+        {
+          name: 'get_sample_data',
+          description: '取样例数据，默认 3 行，最多 10 行，敏感字段脱敏。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              tableName: { type: 'string', description: '表名，支持 schema.table' },
+              columns: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '列名，默认全部',
               },
-              required: ['tableName'],
+              limit: { type: 'number', description: '行数，默认 3，上限 10' },
             },
+            required: ['tableName'],
           },
-          {
-            name: 'clear_cache',
-            description: '清除 Schema 缓存。当数据库结构发生变化（如新增表、修改列）时，可以调用此工具清除缓存。',
-            inputSchema: {
-              type: 'object',
-              properties: {},
-            },
-          },
-          {
-            name: 'get_enum_values',
-            description: '获取指定列的所有唯一值。用于了解 status、type、category 等枚举类型列的所有可能值，帮助生成准确的 WHERE 条件。例如：获取 orders.status 列的所有状态值（pending, shipped, delivered 等）。',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                tableName: {
-                  type: 'string',
-                  description: '表名。支持 schema.table_name 格式指定 Schema（如 analytics.users）。',
-                },
-                columnName: {
-                  type: 'string',
-                  description: '列名（通常是 status、type、category 等枚举类型的列）',
-                },
-                limit: {
-                  type: 'number',
-                  description: '最大返回数量（可选，默认 50，最大 100）。如果唯一值超过此数量，说明该列可能不是枚举类型。',
-                },
-                includeCount: {
-                  type: 'boolean',
-                  description: '是否包含每个值的出现次数（可选，默认 false）。设为 true 可了解数据分布。',
-                },
+        },
+        {
+          name: 'connect_database',
+          description: '连接或切换数据库。默认只读。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', description: '数据库类型', enum: [...DB_TYPE_ENUM] },
+              host: { type: 'string', description: '主机' },
+              port: { type: 'number', description: '端口' },
+              user: { type: 'string', description: '用户名' },
+              password: { type: 'string', description: '密码' },
+              database: { type: 'string', description: '数据库名' },
+              filePath: { type: 'string', description: 'SQLite 文件路径' },
+              allowWrite: { type: 'boolean', description: '兼容旧参数，true 等同 full' },
+              permissionMode: {
+                type: 'string',
+                description: 'safe | readwrite | full',
+                enum: ['safe', 'readwrite', 'full'],
               },
-              required: ['tableName', 'columnName'],
+              authSource: { type: 'string', description: 'MongoDB 认证库' },
+              oracleClientPath: { type: 'string', description: 'Oracle Instant Client 路径' },
             },
+            required: ['type'],
           },
-          {
-            name: 'get_sample_data',
-            description: '获取表的示例数据（已自动脱敏）。用于了解数据格式，如日期格式（2024-01-01 vs 20240101）、ID格式（UUID vs 自增）、金额精度等。敏感数据（手机号、邮箱、身份证等）会自动脱敏保护隐私。',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                tableName: {
-                  type: 'string',
-                  description: '表名。支持 schema.table_name 格式指定 Schema（如 analytics.users）。',
-                },
-                columns: {
-                  type: 'array',
-                  items: { type: 'string' },
-                  description: '要查看的列（可选，默认全部列）',
-                },
-                limit: {
-                  type: 'number',
-                  description: '返回行数（可选，默认 3，最大 10）',
-                },
+        },
+        {
+          name: 'disconnect_database',
+          description: '断开当前连接。',
+          inputSchema: { type: 'object', properties: {} },
+        },
+        {
+          name: 'get_connection_status',
+          description: '当前连接状态。',
+          inputSchema: { type: 'object', properties: {} },
+        },
+      ];
+
+      if (this.enableTrustedCode) {
+        tools.push({
+          name: 'execute_code',
+          description:
+            '在本地 Node.js 中运行可信异步 JS。可传 code 或 filePath。注入 conn、pool、stream(sql, params) 和驱动模块 pg 或 mysql。用 return 返回结果。脚本可访问本机与连接配置，且不受 MCP SQL 权限检查约束。',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              code: {
+                type: 'string',
+                description: '异步函数体。与 filePath 二选一。',
               },
-              required: ['tableName'],
-            },
-          },
-          {
-            name: 'connect_database',
-            description: '连接到数据库。支持动态指定数据库类型和连接参数，无需重启服务。如果当前已有连接，会自动断开旧连接再建立新连接。支持的数据库类型：mysql, postgres, redis, oracle, dm, sqlserver, mongodb, sqlite, kingbase, gaussdb, oceanbase, tidb, clickhouse, polardb, vastbase, highgo, goldendb。',
-            inputSchema: {
-              type: 'object',
-              properties: {
-                type: {
-                  type: 'string',
-                  description: '数据库类型',
-                  enum: [
-                    'mysql', 'postgres', 'redis', 'oracle', 'dm', 'sqlserver',
-                    'mongodb', 'sqlite', 'kingbase', 'gaussdb', 'oceanbase',
-                    'tidb', 'clickhouse', 'polardb', 'vastbase', 'highgo', 'goldendb',
-                  ],
-                },
-                host: { type: 'string', description: '数据库主机地址' },
-                port: { type: 'number', description: '数据库端口' },
-                user: { type: 'string', description: '用户名' },
-                password: { type: 'string', description: '密码' },
-                database: { type: 'string', description: '数据库名称' },
-                filePath: { type: 'string', description: 'SQLite 数据库文件路径' },
-                allowWrite: { type: 'boolean', description: '是否允许写操作（默认 false）' },
-                permissionMode: {
-                  type: 'string',
-                  description: '权限模式: safe(只读) | readwrite(读写不删) | full(完全控制)',
-                  enum: ['safe', 'readwrite', 'full'],
-                },
-                authSource: { type: 'string', description: 'MongoDB 认证数据库（默认 admin）' },
-                oracleClientPath: { type: 'string', description: 'Oracle Instant Client 路径' },
+              filePath: {
+                type: 'string',
+                description: '代码文件路径。与 code 二选一。',
               },
-              required: ['type'],
             },
           },
-          {
-            name: 'disconnect_database',
-            description: '断开当前数据库连接。断开后需要重新调用 connect_database 才能执行查询。',
-            inputSchema: {
-              type: 'object',
-              properties: {},
-            },
-          },
-          {
-            name: 'get_connection_status',
-            description: '获取当前数据库连接状态。返回是否已连接、数据库类型、地址、数据库名、权限模式等信息。',
-            inputSchema: {
-              type: 'object',
-              properties: {},
-            },
-          },
-        ],
-      };
+        });
+      }
+
+      return { tools };
     });
 
-    // 处理工具调用
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params;
 
       try {
-        // 连接管理类 tool 不需要检查数据库连接
         switch (name) {
           case 'connect_database': {
             const {
@@ -227,7 +239,6 @@ export class DatabaseMCPServer {
               filePath, allowWrite, permissionMode, authSource, oracleClientPath,
             } = args as Record<string, any>;
 
-            // 构建新配置
             const newConfig: DbConfig = {
               type: normalizeDbType(type),
               host,
@@ -240,19 +251,17 @@ export class DatabaseMCPServer {
               permissionMode: permissionMode || 'safe',
             };
 
-            // MongoDB 特殊配置
             if (newConfig.type === 'mongodb' && authSource) {
               (newConfig as any).authSource = authSource;
             }
 
-            // Oracle 特殊配置
             if (newConfig.type === 'oracle' && oracleClientPath) {
               newConfig.oracleClientPath = oracleClientPath;
             }
 
-            // 断开旧连接
             if (this.adapter) {
-              console.error('🔄 断开旧数据库连接...');
+              console.error('断开旧数据库连接...');
+              await this.disposeCodeRunner();
               if (this.databaseService) {
                 this.databaseService.clearSchemaCache();
               }
@@ -261,8 +270,7 @@ export class DatabaseMCPServer {
               this.databaseService = null;
             }
 
-            // 建立新连接
-            console.error(`🔌 正在连接 ${newConfig.type} 数据库...`);
+            console.error(`正在连接 ${newConfig.type} 数据库...`);
             const newAdapter = createAdapter(newConfig);
             await newAdapter.connect();
 
@@ -274,12 +282,12 @@ export class DatabaseMCPServer {
               ? `SQLite: ${newConfig.filePath}`
               : `${newConfig.type}: ${newConfig.host}:${newConfig.port}/${newConfig.database || '(default)'}`;
 
-            console.error(`✅ 数据库连接成功: ${connInfo}`);
+            console.error(`数据库连接成功: ${connInfo}`);
 
             return {
               content: [{
                 type: 'text',
-                text: JSON.stringify({
+                text: jsonText({
                   success: true,
                   message: `已成功连接到 ${connInfo}`,
                   connection: {
@@ -289,7 +297,7 @@ export class DatabaseMCPServer {
                     database: newConfig.database,
                     permissionMode: newConfig.permissionMode || 'safe',
                   },
-                }, null, 2),
+                }),
               }],
             };
           }
@@ -299,11 +307,12 @@ export class DatabaseMCPServer {
               return {
                 content: [{
                   type: 'text',
-                  text: JSON.stringify({ success: true, message: '当前没有活跃的数据库连接' }, null, 2),
+                  text: jsonText({ success: true, message: '当前没有活跃的数据库连接' }),
                 }],
               };
             }
 
+            await this.disposeCodeRunner();
             if (this.databaseService) {
               this.databaseService.clearSchemaCache();
             }
@@ -314,15 +323,15 @@ export class DatabaseMCPServer {
             this.config = null;
             this.databaseService = null;
 
-            console.error('👋 数据库连接已断开');
+            console.error('数据库连接已断开');
 
             return {
               content: [{
                 type: 'text',
-                text: JSON.stringify({
+                text: jsonText({
                   success: true,
                   message: `已断开 ${oldType || ''} 数据库连接`,
-                }, null, 2),
+                }),
               }],
             };
           }
@@ -332,10 +341,10 @@ export class DatabaseMCPServer {
               return {
                 content: [{
                   type: 'text',
-                  text: JSON.stringify({
+                  text: jsonText({
                     connected: false,
                     message: '当前未连接任何数据库。请使用 connect_database 工具连接。',
-                  }, null, 2),
+                  }),
                 }],
               };
             }
@@ -354,19 +363,34 @@ export class DatabaseMCPServer {
               status.database = this.config.database;
             }
 
-            if (this.databaseService) {
-              const cacheStats = this.databaseService.getCacheStats();
-              status.schemaCache = {
-                cached: cacheStats.isCached,
-                hitRate: this.databaseService.getCacheHitRate() + '%',
-              };
-            }
-
             return {
               content: [{
                 type: 'text',
-                text: JSON.stringify(status, null, 2),
+                text: jsonText(status),
               }],
+            };
+          }
+
+          case 'execute_code': {
+            if (!this.enableTrustedCode || !this.codeRunner) {
+              throw new Error('代码模式未启用。请使用本地 stdio 并加上 --enable-trusted-code。');
+            }
+            if (!this.config) {
+              throw new Error('数据库未连接。请先使用 connect_database 工具连接数据库。');
+            }
+            if (!isTrustedCodeSupported(this.config.type)) {
+              throw new Error(
+                `当前数据库类型 ${this.config.type} 暂不支持代码模式。驱动: ${getTrustedCodeDriver(this.config.type) || '无'}`
+              );
+            }
+
+            const { code, filePath } = (args || {}) as { code?: string; filePath?: string };
+            const source = await resolveTrustedCodeSource({ code, filePath });
+
+            console.error(filePath ? `执行可信代码文件: ${filePath}` : '执行可信代码...');
+            const output = await this.codeRunner.execute(source, this.config);
+            return {
+              content: [{ type: 'text', text: output }],
             };
           }
 
@@ -374,52 +398,73 @@ export class DatabaseMCPServer {
             break;
         }
 
-        // 以下 tool 需要数据库已连接
         if (!this.databaseService) {
           throw new Error('数据库未连接。请先使用 connect_database 工具连接数据库。');
         }
 
         switch (name) {
           case 'execute_query': {
-            const { query, params } = args as { query: string; params?: unknown[] };
+            const { query, params, format, output } = args as {
+              query: string;
+              params?: unknown[];
+              format?: QueryOutputFormat;
+              output?: 'inline' | 'file';
+            };
 
-            console.error(`📊 执行查询: ${query.substring(0, 100)}...`);
+            console.error(`执行查询: ${query.substring(0, 100)}...`);
 
             const result = await this.databaseService.executeQuery(query, params);
+            const outputFormat: QueryOutputFormat = format === 'json' ? 'json' : 'kv';
+            const text = formatQueryResult(result, outputFormat);
+
+            if (output === 'file') {
+              const filePath = await writeQueryResultFile(text, outputFormat);
+              return {
+                content: [{ type: 'text', text: filePath }],
+              };
+            }
 
             return {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(result, null, 2),
+                  text,
                 },
               ],
             };
           }
 
           case 'get_schema': {
-            const { forceRefresh } = (args as { forceRefresh?: boolean }) || {};
+            const { forceRefresh, full } = (args as { forceRefresh?: boolean; full?: boolean }) || {};
 
-            console.error('📋 获取数据库结构...');
+            console.error('获取数据库结构...');
 
             const schema = await this.databaseService.getSchema(forceRefresh);
 
-            // 添加缓存状态信息
-            const cacheStats = this.databaseService.getCacheStats();
-            const response = {
-              ...schema,
-              _cacheInfo: {
-                cached: cacheStats.isCached,
-                cachedAt: cacheStats.cachedAt?.toISOString(),
-                hitRate: this.databaseService.getCacheHitRate() + '%',
-              },
-            };
+            if (full) {
+              const cacheStats = this.databaseService.getCacheStats();
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: jsonText({
+                      ...schema,
+                      _cacheInfo: {
+                        cached: cacheStats.isCached,
+                        cachedAt: cacheStats.cachedAt?.toISOString(),
+                        hitRate: this.databaseService.getCacheHitRate() + '%',
+                      },
+                    }),
+                  },
+                ],
+              };
+            }
 
             return {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(response, null, 2),
+                  text: jsonText(toSchemaOverview(schema)),
                 },
               ],
             };
@@ -428,7 +473,7 @@ export class DatabaseMCPServer {
           case 'get_table_info': {
             const { tableName, forceRefresh } = args as { tableName: string; forceRefresh?: boolean };
 
-            console.error(`📄 获取表信息: ${tableName}`);
+            console.error(`获取表信息: ${tableName}`);
 
             const table = await this.databaseService.getTableInfo(tableName, forceRefresh);
 
@@ -436,14 +481,14 @@ export class DatabaseMCPServer {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(table, null, 2),
+                  text: jsonText(table),
                 },
               ],
             };
           }
 
           case 'clear_cache': {
-            console.error('🗑️ 清除 Schema 缓存...');
+            console.error('清除 Schema 缓存...');
 
             this.databaseService.clearSchemaCache();
 
@@ -451,10 +496,10 @@ export class DatabaseMCPServer {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify({
+                  text: jsonText({
                     success: true,
                     message: 'Schema 缓存已清除',
-                  }, null, 2),
+                  }),
                 },
               ],
             };
@@ -468,7 +513,7 @@ export class DatabaseMCPServer {
               includeCount?: boolean;
             };
 
-            console.error(`🔢 获取枚举值: ${tableName}.${columnName}`);
+            console.error(`获取枚举值: ${tableName}.${columnName}`);
 
             const result = await this.databaseService.getEnumValues(
               tableName,
@@ -481,7 +526,7 @@ export class DatabaseMCPServer {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(result, null, 2),
+                  text: jsonText(result),
                 },
               ],
             };
@@ -494,7 +539,7 @@ export class DatabaseMCPServer {
               limit?: number;
             };
 
-            console.error(`📝 获取示例数据: ${tableName}`);
+            console.error(`获取示例数据: ${tableName}`);
 
             const result = await this.databaseService.getSampleData(
               tableName,
@@ -506,7 +551,7 @@ export class DatabaseMCPServer {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(result, null, 2),
+                  text: jsonText(result),
                 },
               ],
             };
@@ -517,7 +562,7 @@ export class DatabaseMCPServer {
         }
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        console.error(`❌ 错误: ${errorMessage}`);
+        console.error(`错误: ${errorMessage}`);
 
         return {
           content: [
@@ -530,6 +575,12 @@ export class DatabaseMCPServer {
         };
       }
     });
+  }
+
+  private async disposeCodeRunner(): Promise<void> {
+    if (this.codeRunner) {
+      await this.codeRunner.dispose();
+    }
   }
 
   /**
@@ -557,20 +608,17 @@ export class DatabaseMCPServer {
       throw new Error('必须先设置数据库适配器才能连接数据库');
     }
 
-    // 连接数据库
-    console.error('🔌 正在连接数据库...');
+    console.error('正在连接数据库...');
     await this.adapter.connect();
-    console.error('✅ 数据库连接成功');
+    console.error('数据库连接成功');
 
-    // 显示安全模式状态
     if (this.config?.allowWrite) {
-      console.error('⚠️  警告: 写入模式已启用，请谨慎操作！');
+      console.error('警告: 写入模式已启用，请谨慎操作！');
     } else {
-      console.error('🛡️  安全模式: 只读模式（推荐）');
+      console.error('安全模式: 只读模式（推荐）');
     }
 
-    // 显示缓存配置
-    console.error('📦 Schema 缓存已启用 (默认 TTL: 5 分钟)');
+    console.error('Schema 缓存已启用 (默认 TTL: 5 分钟)');
   }
 
   /**
@@ -584,40 +632,41 @@ export class DatabaseMCPServer {
    * 启动服务器（使用 stdio 传输，用于 Claude Desktop）
    */
   async start(): Promise<void> {
-    // 如果有初始配置和适配器，先连接；否则等待 AI 调用 connect_database
     if (this.adapter) {
       await this.connectDatabase();
     } else {
-      console.error('📡 MCP 服务器以无连接模式启动，等待通过 connect_database 工具连接数据库...');
+      console.error('MCP 服务器以无连接模式启动，等待通过 connect_database 工具连接数据库...');
     }
 
-    // 启动 MCP 服务器（stdio 模式）
+    if (this.enableTrustedCode) {
+      console.error('警告: 已启用可信代码模式。脚本可访问本机与连接配置，且不受 MCP SQL 权限检查约束。请仅运行可信脚本，并使用最小权限数据库账号。');
+    }
+
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
 
-    console.error('🚀 MCP 服务器已启动，等待客户端连接...');
+    console.error('MCP 服务器已启动，等待客户端连接...');
   }
 
   /**
    * 停止服务器
    */
   async stop(): Promise<void> {
-    // 1. 关闭 MCP Server（释放 transport 层资源：stdin/stdout 监听器等）
+    await this.disposeCodeRunner();
+
     try {
       await this.server.close();
     } catch (err) {
       console.error('关闭 MCP Server 时出错:', err instanceof Error ? err.message : String(err));
     }
 
-    // 2. 清理 Schema 缓存
     if (this.databaseService) {
       this.databaseService.clearSchemaCache();
     }
 
-    // 3. 断开数据库连接
     if (this.adapter) {
       await this.adapter.disconnect();
-      console.error('👋 数据库连接已关闭');
+      console.error('数据库连接已关闭');
     }
   }
 }

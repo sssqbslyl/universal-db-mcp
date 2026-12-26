@@ -301,6 +301,31 @@ npx universal-db-mcp --type mysql --permission-mode full ...
 - 通过 VPN 或跳板机连接
 - 定期审计查询日志
 
+## MCP 输出与代码模式
+
+`get_schema` 默认只返回库名、类型和表清单。需要完整结构时传 `full: true`，单表细节用 `get_table_info`。
+
+`execute_query` 默认返回稀疏 KV：先声明完整 Schema，再按行输出有值字段，省略的字段视为 NULL。需要原始结果时传 `format: "json"`。结果较大或不想直接进入上下文时，可传 `output: "file"`，工具会把同样内容写入临时文件并返回绝对路径；默认 `output: "inline"` 直接返回结果。
+
+本地 stdio 可加 `--enable-trusted-code` 启用 `execute_code`。可直接传 `code`，或传 `filePath` 执行本地代码文件。该模式会启动独立 Node.js 进程，并注入原生 `pg` 或 `mysql2/promise` 的 `conn`、`pool` 和 `stream(sql, params)`。脚本用 `return` 返回结果。
+
+```bash
+npx universal-db-mcp --type postgres --host localhost --port 5432 --user readonly --database app --enable-trusted-code
+```
+
+```javascript
+const rows = [];
+for await (const row of stream('SELECT id, name FROM users')) {
+  rows.push(row);
+  if (rows.length >= 20) break;
+}
+return rows;
+```
+
+也可以传入本地文件路径，例如 `{ "filePath": "./scripts/query.js" }`。文件内容与 `code` 相同，需使用 `return` 返回结果。
+
+可信代码模式不是沙箱：脚本可访问本机和连接配置，也不走 MCP 的 SQL 权限检查。仅运行可信脚本，并使用最小权限数据库账号。远程 MCP 和 REST 不会开放此工具。目前支持 PostgreSQL、MySQL 及其兼容库。
+
 ## 🔌 支持的平台
 
 Universal DB MCP 可与任何支持 MCP 协议或 REST API 的平台配合使用。以下是完整列表：

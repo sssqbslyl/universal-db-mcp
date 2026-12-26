@@ -19,6 +19,7 @@ import type {
   RelationshipInfo,
 } from '../types/adapter.js';
 import { isWriteOperation as checkWriteOperation } from '../utils/safety.js';
+import { queryPgColumns } from '../utils/pg-schema-sql.js';
 
 const { Pool } = pg;
 
@@ -169,26 +170,8 @@ export class HighGoAdapter implements DbAdapter {
       // 获取当前数据库名
       const databaseName = this.config.database || 'highgo';
 
-      // 批量获取所有表的列信息（支持多 schema）
-      const allColumnsResult = await this.pool!.query(`
-        SELECT
-          c.table_schema,
-          c.table_name,
-          c.column_name,
-          c.data_type,
-          c.is_nullable,
-          c.column_default,
-          c.character_maximum_length,
-          c.numeric_precision,
-          c.numeric_scale,
-          c.ordinal_position
-        FROM information_schema.columns c
-        JOIN information_schema.tables t
-          ON c.table_schema = t.table_schema AND c.table_name = t.table_name
-        WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-          AND t.table_type = 'BASE TABLE'
-        ORDER BY c.table_schema, c.table_name, c.ordinal_position
-      `);
+      // 批量获取所有表的列信息（支持多 schema，含字段注释）
+      const allColumns = await queryPgColumns((sql) => this.pool!.query(sql));
 
       // 批量获取所有表的主键信息
       const allPrimaryKeysResult = await this.pool!.query(`
@@ -218,7 +201,7 @@ export class HighGoAdapter implements DbAdapter {
         JOIN pg_class i ON i.oid = ix.indexrelid
         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
         JOIN pg_namespace n ON n.oid = t.relnamespace
-        WHERE t.relkind = 'r'
+        WHERE t.relkind IN ('r', 'p')
           AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
           AND NOT ix.indisprimary
         ORDER BY n.nspname, t.relname, i.relname, a.attnum
@@ -233,7 +216,7 @@ export class HighGoAdapter implements DbAdapter {
           obj_description(c.oid, 'pg_class') as table_comment
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind = 'r'
+        WHERE c.relkind IN ('r', 'p')
           AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
       `);
 
@@ -284,7 +267,7 @@ export class HighGoAdapter implements DbAdapter {
       return this.assembleSchema(
         databaseName,
         version,
-        allColumnsResult.rows,
+        allColumns,
         allPrimaryKeysResult.rows,
         allIndexesResult.rows,
         allStatsResult.rows,
@@ -338,6 +321,7 @@ export class HighGoAdapter implements DbAdapter {
         type: dataType,
         nullable: col.is_nullable === 'YES',
         defaultValue: col.column_default || undefined,
+        comment: col.column_comment || undefined,
       });
     }
 

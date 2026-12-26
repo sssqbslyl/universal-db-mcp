@@ -32,6 +32,7 @@ export async function startMcpServer(): Promise<void> {
     .option('--danger-allow-write', '启用完全写入模式（危险！等价于 --permission-mode=full）', false)
     .option('--permission-mode <mode>', '权限模式: safe(只读) | readwrite(读写不删) | full(完全控制)', 'safe')
     .option('--permissions <list>', '自定义权限列表，逗号分隔: read,insert,update,delete,ddl')
+    .option('--enable-trusted-code', '启用本地可信代码模式（非沙箱，仅 stdio）', false)
     .action(async (options) => {
       try {
         // 提取 graceful shutdown 逻辑为复用函数
@@ -117,10 +118,15 @@ export async function startMcpServer(): Promise<void> {
             console.error(`   数据库名: ${config.database || '(默认)'}`);
           }
           console.error(`   权限模式: ${isSafeMode ? '✅ 只读模式' : '⚠️  ' + formatPermissions(permissions)}`);
+          if (options.enableTrustedCode) {
+            console.error('   可信代码模式: 已启用（非沙箱，脚本可访问本机与连接配置）');
+          }
           console.error('');
 
           // Create server
-          const server = new DatabaseMCPServer(config);
+          const server = new DatabaseMCPServer(config, undefined, {
+            enableTrustedCode: Boolean(options.enableTrustedCode),
+          });
 
           // Create adapter using factory
           const adapter = createAdapter(config);
@@ -133,9 +139,14 @@ export async function startMcpServer(): Promise<void> {
         } else {
           // === 无初始配置：无连接模式启动 ===
           console.error('📡 无连接模式：未指定数据库类型，等待通过 connect_database 工具动态连接...');
+          if (options.enableTrustedCode) {
+            console.error('⚠️  可信代码模式已启用（非沙箱，脚本可访问本机与连接配置）');
+          }
           console.error('');
 
-          const server = new DatabaseMCPServer();
+          const server = new DatabaseMCPServer(undefined, undefined, {
+            enableTrustedCode: Boolean(options.enableTrustedCode),
+          });
           await server.start();
 
           setupGracefulShutdown(server);

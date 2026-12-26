@@ -8,6 +8,7 @@
  */
 
 import mysql from 'mysql2/promise';
+import type { MySQLQueryParams } from '../types/mysql.js';
 import type {
   DbAdapter,
   QueryResult,
@@ -104,7 +105,7 @@ export class GoldenDBAdapter implements DbAdapter {
   /**
    * 执行 SQL 查询
    */
-  async executeQuery(query: string, params?: unknown[]): Promise<QueryResult> {
+  async executeQuery(query: string, params?: MySQLQueryParams): Promise<QueryResult> {
     if (!this.pool) {
       throw new Error('数据库未连接');
     }
@@ -122,6 +123,7 @@ export class GoldenDBAdapter implements DbAdapter {
           executionTime,
           metadata: {
             fieldCount: fields?.length || 0,
+            fields: (fields || []).map((field) => ({ name: field.name })),
           },
         };
       } else {

@@ -302,6 +302,31 @@ npx universal-db-mcp --type mysql --permission-mode full ...
 - Connect through VPN or bastion hosts
 - Regularly audit query logs
 
+## MCP Output and Code Mode
+
+`get_schema` returns database name, type, and the table list by default. Pass `full: true` for the complete schema, and use `get_table_info` for one table.
+
+`execute_query` defaults to sparse KV: it declares the full schema, then prints only non-NULL fields on each row. Pass `format: "json"` for the original result object. For large results, pass `output: "file"` to write the same content to a temp file and return its absolute path. The default `output: "inline"` returns the result directly.
+
+Local stdio can enable `execute_code` with `--enable-trusted-code`. Pass either `code` or `filePath` to run a local script file. This starts a separate Node.js process and injects native `pg` or `mysql2/promise` objects: `conn`, `pool`, and `stream(sql, params)`. Return a value from the script to send it back.
+
+```bash
+npx universal-db-mcp --type postgres --host localhost --port 5432 --user readonly --database app --enable-trusted-code
+```
+
+```javascript
+const rows = [];
+for await (const row of stream('SELECT id, name FROM users')) {
+  rows.push(row);
+  if (rows.length >= 20) break;
+}
+return rows;
+```
+
+You can also pass a local file path, for example `{ "filePath": "./scripts/query.js" }`. The file contents are the same as `code` and should use `return` to send a result.
+
+Trusted code mode is not a sandbox. Scripts can access the local machine and connection settings, and they bypass MCP SQL permission checks. Run only trusted scripts with a least-privilege database account. Remote MCP and REST do not expose this tool. It currently supports PostgreSQL, MySQL, and compatible databases.
+
 ## 🔌 Supported Platforms
 
 Universal DB MCP works with any platform that supports the MCP protocol or REST API. Here's a comprehensive list:
