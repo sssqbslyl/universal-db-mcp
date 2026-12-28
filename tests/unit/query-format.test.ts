@@ -108,6 +108,30 @@ describe('query format', () => {
     expect(json.includes('\n')).toBe(false);
   });
 
+  it('does not throw when rows is missing', () => {
+    const text = formatSparseKv({ rows: undefined as unknown as QueryResult['rows'] });
+    expect(text).toBe('# rows=0');
+  });
+
+  it('summarizes multi-statement write results', () => {
+    const text = formatSparseKv({
+      rows: [],
+      affectedRows: 2,
+      metadata: {
+        command: 'COMMIT',
+        statementCount: 3,
+        statements: [
+          { command: 'BEGIN', affectedRows: 0, rowCount: 0 },
+          { command: 'INSERT', affectedRows: 2, rowCount: 0 },
+          { command: 'COMMIT', affectedRows: 0, rowCount: 0 },
+        ],
+      },
+    });
+    expect(text).toContain('# statements=3');
+    expect(text).toContain('#2 INSERT affectedRows=2');
+    expect(text).toContain('# write affectedRows=2');
+  });
+
   it('uses fewer characters than pretty JSON for sparse rows', () => {
     const kv = formatSparseKv(sample);
     const pretty = JSON.stringify(sample, null, 2);

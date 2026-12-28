@@ -20,35 +20,44 @@ export function formatQueryResult(
 }
 
 export function formatSparseKv(result: QueryResult): string {
+  const rows = Array.isArray(result.rows) ? result.rows : [];
   const fields = readFieldNames(result);
   const duplicate = findDuplicateName(fields);
   if (duplicate) {
     return `# Error: duplicate column "${duplicate}". Use SQL aliases.`;
   }
 
-  const columns = collectColumns(result.rows, fields);
+  const columns = collectColumns(rows, fields);
   const lines: string[] = [];
+  const statements = readStatementSummaries(result);
+
+  if (statements.length > 1) {
+    lines.push(`# statements=${statements.length}`);
+    statements.forEach((statement, index) => {
+      lines.push(formatStatementSummary(index + 1, statement));
+    });
+  }
 
   if (columns.length > 0) {
     lines.push(`# Schema: ${columns.join(', ')} (omitted fields = NULL)`);
   }
 
-  const isWrite = isWriteResult(result);
-  if (result.rows.length === 0) {
+  const isWrite = isWriteResult({ ...result, rows });
+  if (rows.length === 0) {
     if (isWrite) {
-      lines.push(formatWriteMeta(result));
-    } else {
+      lines.push(formatWriteMeta({ ...result, rows }));
+    } else if (statements.length <= 1) {
       lines.push('# rows=0');
     }
     return lines.join('\n');
   }
 
-  result.rows.forEach((row, index) => {
+  rows.forEach((row, index) => {
     lines.push(formatRow(index + 1, row, columns));
   });
 
   if (isWrite) {
-    lines.push(formatWriteMeta(result));
+    lines.push(formatWriteMeta({ ...result, rows }));
   }
 
   return lines.join('\n');
@@ -154,7 +163,40 @@ function needsQuotes(value: string): boolean {
   return /[\s="'\\]/.test(value) || value.includes('\n') || value.includes('\r');
 }
 
+interface StatementSummary {
+  command?: string;
+  affectedRows?: number;
+  rowCount?: number;
+}
+
+function readStatementSummaries(result: QueryResult): StatementSummary[] {
+  const raw = result.metadata?.statements;
+  if (!Array.isArray(raw)) return [];
+
+  return raw.filter((item): item is StatementSummary => Boolean(item) && typeof item === 'object');
+}
+
+function formatStatementSummary(index: number, statement: StatementSummary): string {
+  const parts = [`#${index}`];
+  if (typeof statement.command === 'string' && statement.command.length > 0) {
+    parts.push(statement.command);
+  }
+  if (typeof statement.rowCount === 'number' && statement.rowCount > 0) {
+    parts.push(`rows=${statement.rowCount}`);
+  } else if (typeof statement.affectedRows === 'number' && statement.affectedRows > 0) {
+    parts.push(`affectedRows=${statement.affectedRows}`);
+  }
+  return parts.join(' ');
+}
+
 function isWriteResult(result: QueryResult): boolean {
+  const statements = readStatementSummaries(result);
+  if (statements.length > 1) {
+    return statements.some((statement) =>
+      typeof statement.command === 'string' && /^(INSERT|UPDATE|DELETE|REPLACE|MERGE)$/i.test(statement.command)
+    ) || (typeof result.affectedRows === 'number' && result.affectedRows > 0 && result.rows.length === 0);
+  }
+
   const command = result.metadata?.command;
   if (typeof command === 'string') {
     return /^(INSERT|UPDATE|DELETE|REPLACE|MERGE)$/i.test(command);

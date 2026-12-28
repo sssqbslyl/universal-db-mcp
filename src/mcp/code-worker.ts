@@ -6,6 +6,7 @@
 import pg from 'pg';
 import mysql from 'mysql2/promise';
 import QueryStream from 'pg-query-stream';
+import { createTrustedUserFunction, trustedRequire } from './code-runtime.js';
 
 const MAX_RESULT_CHARS = 200_000;
 
@@ -26,10 +27,6 @@ interface RunMessage {
   code: string;
   config: WorkerConfig;
 }
-
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
-  ...args: string[]
-) => (...fnArgs: unknown[]) => Promise<unknown>;
 
 function send(message: unknown): void {
   if (typeof process.send === 'function') {
@@ -87,8 +84,8 @@ async function runPg(code: string, config: WorkerConfig): Promise<string> {
   };
 
   try {
-    const fn = new AsyncFunction('conn', 'pool', 'stream', 'pg', `"use strict";\n${code}`);
-    const result = await fn(conn, pool, stream, pg);
+    const fn = createTrustedUserFunction(code, 'pg');
+    const result = await fn(conn, pool, stream, pg, trustedRequire);
     return serializeResult(result);
   } finally {
     try {
@@ -120,8 +117,8 @@ async function runMysql(code: string, config: WorkerConfig): Promise<string> {
   };
 
   try {
-    const fn = new AsyncFunction('conn', 'pool', 'stream', 'mysql', `"use strict";\n${code}`);
-    const result = await fn(conn, pool, stream, mysql);
+    const fn = createTrustedUserFunction(code, 'mysql');
+    const result = await fn(conn, pool, stream, mysql, trustedRequire);
     return serializeResult(result);
   } finally {
     try {

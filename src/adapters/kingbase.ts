@@ -20,6 +20,7 @@ import type {
 } from '../types/adapter.js';
 import { isWriteOperation as checkWriteOperation } from '../utils/safety.js';
 import { queryPgColumns } from '../utils/pg-schema-sql.js';
+import { normalizePgQueryResult, type PgResultLike } from '../utils/pg-query-result.js';
 
 const { Pool } = pg;
 
@@ -115,19 +116,7 @@ export class KingbaseAdapter implements DbAdapter {
     try {
       const result = await this.withRetry(() => this.pool!.query(query, params));
       const executionTime = Date.now() - startTime;
-
-      return {
-        rows: result.rows,
-        affectedRows: result.rowCount || 0,
-        executionTime,
-        metadata: {
-          command: result.command,
-          fields: result.fields?.map(f => ({
-            name: f.name,
-            dataTypeID: f.dataTypeID,
-          })),
-        },
-      };
+      return normalizePgQueryResult(result as PgResultLike | PgResultLike[], executionTime);
     } catch (error) {
       throw new Error(
         `查询执行失败: ${error instanceof Error ? error.message : String(error)}`

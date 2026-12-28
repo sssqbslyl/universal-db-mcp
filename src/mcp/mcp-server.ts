@@ -84,7 +84,7 @@ export class DatabaseMCPServer {
       const tools: Array<Record<string, unknown>> = [
         {
           name: 'execute_query',
-          description: '执行 SQL。默认稀疏 KV，format=json 返回原始结果。output=file 时写入临时文件并返回绝对路径。',
+          description: '执行 SQL。PostgreSQL 及其兼容库支持一次提交多条语句。默认稀疏 KV，format=json 返回原始结果。output=file 时写入临时文件并返回绝对路径。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -208,7 +208,7 @@ export class DatabaseMCPServer {
         tools.push({
           name: 'execute_code',
           description:
-            '在本地 Node.js 中运行可信异步 JS。可传 code 或 filePath。注入 conn、pool、stream(sql, params) 和驱动模块 pg 或 mysql。用 return 返回结果。脚本可访问本机与连接配置，且不受 MCP SQL 权限检查约束。',
+            '在本地 Node.js 中运行可信异步 JS 函数体。可传 code 或 filePath。注入 conn、pool、stream(sql, params)、驱动模块 pg 或 mysql，以及 require。可用 require("fs") 读本地文件，用 return 返回结果。脚本可访问本机与连接配置，且不受 MCP SQL 权限检查约束。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -410,6 +410,10 @@ export class DatabaseMCPServer {
               format?: QueryOutputFormat;
               output?: 'inline' | 'file';
             };
+
+            if (typeof query !== 'string' || query.trim().length === 0) {
+              throw new Error('请提供 query，内容为 SQL 文本。');
+            }
 
             console.error(`执行查询: ${query.substring(0, 100)}...`);
 

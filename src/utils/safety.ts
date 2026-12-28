@@ -4,6 +4,7 @@
  */
 
 import type { DbConfig, PermissionType } from '../types/adapter.js';
+import { getSqlStatementsForCheck, stripSqlLiterals } from './sql-text.js';
 
 /**
  * 操作类型到 SQL 关键字的映射
@@ -56,36 +57,47 @@ function startsWithKeyword(query: string, keyword: string): boolean {
   return pattern.test(query);
 }
 
+function statementStartsWithWith(query: string): boolean {
+  return startsWithKeyword(stripSqlLiterals(query), 'WITH');
+}
+
+function containsKeyword(query: string, keyword: string): boolean {
+  const pattern = new RegExp(`\\b${keyword}\\b`, 'i');
+  return pattern.test(stripSqlLiterals(query));
+}
+
+/**
+ * 检测单条语句中的写操作。WITH ... INSERT/UPDATE/DELETE 也会被识别。
+ */
+function detectStatementWrites(query: string): Array<{ type: Exclude<PermissionType, 'read'>; keyword: string }> {
+  const detected: Array<{ type: Exclude<PermissionType, 'read'>; keyword: string }> = [];
+  const scanWholeStatement = statementStartsWithWith(query);
+
+  for (const [opType, keywords] of Object.entries(OPERATION_KEYWORDS)) {
+    for (const keyword of keywords) {
+      const matched = scanWholeStatement
+        ? containsKeyword(query, keyword)
+        : startsWithKeyword(query, keyword);
+      if (matched) {
+        detected.push({ type: opType as Exclude<PermissionType, 'read'>, keyword });
+      }
+    }
+  }
+
+  return detected;
+}
+
+function detectQueryWrites(query: string): Array<{ type: Exclude<PermissionType, 'read'>; keyword: string }> {
+  return getSqlStatementsForCheck(query).flatMap((statement) => detectStatementWrites(statement));
+}
+
 /**
  * 检查 SQL 语句是否包含写操作
  * @param query - 待检查的 SQL 语句
  * @returns 如果包含写操作返回 true
  */
 export function isWriteOperation(query: string): boolean {
-  const upperQuery = query.trim().toUpperCase();
-  for (const keywords of Object.values(OPERATION_KEYWORDS)) {
-    for (const keyword of keywords) {
-      if (startsWithKeyword(upperQuery, keyword)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * 检测查询的操作类型
- */
-function detectOperationType(query: string): { type: Exclude<PermissionType, 'read'>; keyword: string } | null {
-  const upperQuery = query.trim().toUpperCase();
-  for (const [opType, keywords] of Object.entries(OPERATION_KEYWORDS)) {
-    for (const keyword of keywords) {
-      if (startsWithKeyword(upperQuery, keyword)) {
-        return { type: opType as Exclude<PermissionType, 'read'>, keyword };
-      }
-    }
-  }
-  return null;
+  return detectQueryWrites(query).length > 0;
 }
 
 /**
@@ -103,8 +115,8 @@ export function validateQuery(query: string, configOrAllowWrite: DbConfig | bool
     permissions = resolvePermissions(configOrAllowWrite);
   }
 
-  const detected = detectOperationType(query);
-  if (detected && !permissions.includes(detected.type)) {
+  const detected = detectQueryWrites(query).find((item) => !permissions.includes(item.type));
+  if (detected) {
     const permissionLabels: Record<string, string> = {
       insert: '插入(insert)',
       update: '更新(update)',
