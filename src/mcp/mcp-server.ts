@@ -404,14 +404,20 @@ export class DatabaseMCPServer {
 
         switch (name) {
           case 'execute_query': {
-            const { query, params, format, output } = args as {
-              query: string;
+            const input = (args || {}) as {
+              query?: unknown;
               params?: unknown[];
               format?: QueryOutputFormat;
               output?: 'inline' | 'file';
+              code?: unknown;
+              filePath?: unknown;
             };
+            const { query, params, format, output } = input;
 
             if (typeof query !== 'string' || query.trim().length === 0) {
+              if (typeof input.code === 'string' || typeof input.filePath === 'string') {
+                throw new Error('execute_query 需要 query（SQL 文本）。code 和 filePath 属于 execute_code。');
+              }
               throw new Error('请提供 query，内容为 SQL 文本。');
             }
 

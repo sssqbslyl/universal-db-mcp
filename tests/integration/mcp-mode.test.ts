@@ -199,6 +199,14 @@ describe('MCP Mode Integration Tests', () => {
         expect(json.rows).toHaveLength(2);
         expect(json.rows[0].note).toBeNull();
 
+        const wrongArgs = await client.callTool({
+          name: 'execute_query',
+          arguments: { code: 'const sql = "SELECT 1";' },
+        });
+        expect(wrongArgs.isError).toBe(true);
+        expect(toolText(wrongArgs)).toContain('execute_query 需要 query');
+        expect(toolText(wrongArgs)).not.toContain('substring');
+
         const filePath = toolText(await client.callTool({
           name: 'execute_query',
           arguments: {
